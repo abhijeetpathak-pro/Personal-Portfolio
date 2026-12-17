@@ -1,0 +1,1 @@
+{"routes":[{"path":"/","title":"Home"},{"path":"/projects","title":"Projects"},{"path":"/skills","title":"Skills"},{"path":"/certificates","title":"Certificates"},{"path":"/certificates/:slug","title":"Certificate detail"}]}
