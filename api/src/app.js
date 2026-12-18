@@ -2,8 +2,8 @@ import cors from "cors";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
 import helmet from "helmet";
-import nodemailer from "nodemailer";
 import { z } from "zod";
+import { createGmailSender } from "./gmail.js";
 
 const contactSchema = z.object({
   name: z.string().trim().min(2).max(100),
@@ -21,56 +21,10 @@ const allowedOriginsFrom = env => new Set(
     .filter(Boolean),
 );
 
-function createDefaultSender(env) {
-  return async contact => {
-    const host = env.SMTP_HOST?.trim();
-    const user = env.SMTP_USER?.trim();
-    const pass = env.SMTP_PASS;
-    const from = env.SMTP_FROM?.trim();
-    const to = env.CONTACT_TO_EMAIL?.trim();
-    const port = Number(env.SMTP_PORT || 587);
-
-    if (!host || !user || !pass || !from || !to || !Number.isInteger(port)) {
-      if (env.NODE_ENV !== "production") {
-        console.info("[contact preview] SMTP is not configured; this test submission was not emailed.");
-        return "preview";
-      }
-      const error = new Error("Email delivery is not configured yet.");
-      error.code = "EMAIL_NOT_CONFIGURED";
-      throw error;
-    }
-
-    const transporter = nodemailer.createTransport({
-      host,
-      port,
-      secure: String(env.SMTP_SECURE).toLowerCase() === "true" || port === 465,
-      auth: { user, pass },
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 15000,
-    });
-
-    await transporter.sendMail({
-      from,
-      to,
-      replyTo: contact.email,
-      subject: `[Portfolio contact] ${contact.subject}`,
-      text: [
-        `Name: ${contact.name}`,
-        `Email: ${contact.email}`,
-        contact.company ? `Company: ${contact.company}` : "",
-        `Subject: ${contact.subject}`,
-        "",
-        contact.message,
-      ].filter(Boolean).join("\n"),
-    });
-    return "email";
-  };
-}
-
-export function createApp({ env = process.env, sendEmail = createDefaultSender(env) } = {}) {
+export function createApp({ env = process.env, sendEmail, fetchImpl = globalThis.fetch } = {}) {
   const app = express();
   const allowedOrigins = allowedOriginsFrom(env);
+  const emailSender = sendEmail ?? createGmailSender(env, fetchImpl);
 
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
@@ -97,7 +51,7 @@ export function createApp({ env = process.env, sendEmail = createDefaultSender(e
     standardHeaders: "draft-7",
     legacyHeaders: false,
     message: { error: "Too many messages in a short time. Please wait and try again." },
-  }), async (req, res, next) => {
+  }), async (req, res) => {
     const parsed = contactSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Please check the form fields and try again." });
@@ -108,7 +62,7 @@ export function createApp({ env = process.env, sendEmail = createDefaultSender(e
     if (contact.website.trim()) return res.status(202).json({ ok: true, delivery: "filtered" });
 
     try {
-      const delivery = await sendEmail(contact);
+      const delivery = await emailSender(contact);
       return res.status(202).json({ ok: true, delivery });
     } catch (error) {
       if (error?.code === "EMAIL_NOT_CONFIGURED") {
