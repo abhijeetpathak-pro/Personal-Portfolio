@@ -3,7 +3,7 @@ import express from "express";
 import { rateLimit } from "express-rate-limit";
 import helmet from "helmet";
 import { z } from "zod";
-import { createGmailSender } from "./gmail.js";
+import { createBrevoSender } from "./brevo.js";
 
 const contactSchema = z.object({
   name: z.string().trim().min(2).max(100),
@@ -24,7 +24,7 @@ const allowedOriginsFrom = env => new Set(
 export function createApp({ env = process.env, sendEmail, fetchImpl = globalThis.fetch } = {}) {
   const app = express();
   const allowedOrigins = allowedOriginsFrom(env);
-  const emailSender = sendEmail ?? createGmailSender(env, fetchImpl);
+  const emailSender = sendEmail ?? createBrevoSender(env, fetchImpl);
 
   app.disable("x-powered-by");
   app.set("trust proxy", 1);

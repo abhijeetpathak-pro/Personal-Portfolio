@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
 import { createApp } from "../src/app.js";
-import { createGmailSender } from "../src/gmail.js";
+import { createBrevoSender } from "../src/brevo.js";
 
 const validMessage = {
   name: "Akhil Example",
@@ -13,12 +13,11 @@ const validMessage = {
   website: "",
 };
 
-const gmailEnv = {
+const brevoEnv = {
   NODE_ENV: "production",
-  GMAIL_CLIENT_ID: "example-client-id",
-  GMAIL_CLIENT_SECRET: "example-client-secret",
-  GMAIL_REFRESH_TOKEN: "example-refresh-token",
-  GMAIL_USER: "sender@example.com",
+  BREVO_API_KEY: "test-brevo-api-key",
+  BREVO_FROM_EMAIL: "sender@example.com",
+  BREVO_FROM_NAME: "Portfolio Contact",
   CONTACT_TO_EMAIL: "inbox@example.com",
 };
 
@@ -61,82 +60,49 @@ test("honeypot submissions are acknowledged without sending email", async () => 
   assert.equal(sent, false);
 });
 
-test("production requests fail clearly when Gmail OAuth is not configured", async () => {
+test("production requests fail clearly when Brevo is not configured", async () => {
   const app = createApp({ env: { NODE_ENV: "production" } });
   const response = await request(app).post("/api/contact").send(validMessage);
   assert.equal(response.status, 503);
   assert.match(response.body.error, /not configured/i);
 });
 
-test("development submissions without Gmail OAuth are preview-only", async () => {
+test("development submissions without Brevo credentials are preview-only", async () => {
   const app = createApp({ env: { NODE_ENV: "development" } });
   const response = await request(app).post("/api/contact").send(validMessage);
   assert.equal(response.status, 202);
   assert.equal(response.body.delivery, "preview");
 });
 
-test("Gmail sender exchanges OAuth refresh token and sends a base64url MIME message", async () => {
-  const calls = [];
-  const sender = createGmailSender(gmailEnv, async (url, options) => {
-    calls.push({ url, options });
-    if (url === "https://oauth2.googleapis.com/token") {
-      return jsonResponse({ access_token: "temporary-access-token", expires_in: 3600 });
-    }
-    return jsonResponse({ id: "gmail-message-id" });
+test("Brevo sender calls the HTTPS API with safe sender, recipient, and visitor reply-to", async () => {
+  let call;
+  const sender = createBrevoSender(brevoEnv, async (url, options) => {
+    call = { url, options };
+    return jsonResponse({ messageId: "brevo-message-id" }, 201);
   });
 
   assert.equal(await sender(validMessage), "email");
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].url, "https://oauth2.googleapis.com/token");
-  const tokenRequest = new URLSearchParams(calls[0].options.body);
-  assert.equal(tokenRequest.get("grant_type"), "refresh_token");
-  assert.equal(tokenRequest.get("refresh_token"), gmailEnv.GMAIL_REFRESH_TOKEN);
-  assert.equal(calls[1].url, "https://gmail.googleapis.com/gmail/v1/users/me/messages/send");
-  assert.equal(calls[1].options.headers.Authorization, "Bearer temporary-access-token");
-
-  const raw = JSON.parse(calls[1].options.body).raw;
-  assert.match(raw, /^[A-Za-z0-9_-]+$/);
-  const mime = Buffer.from(raw, "base64url").toString("utf8");
-  assert.match(mime, /From: .*sender@example\.com/);
-  assert.match(mime, /To: inbox@example\.com/);
-  assert.match(mime, /Reply-To: visitor@example\.com/);
-  assert.match(mime, /Subject: =\?UTF-8\?B\?.+\?=/);
-  assert.match(mime, /Content-Transfer-Encoding: base64/);
-  assert.match(Buffer.from(mime.split("\r\n\r\n").at(-1).replace(/\r\n/g, ""), "base64").toString("utf8"), /I would like to discuss/);
+  assert.equal(call.url, "https://api.brevo.com/v3/smtp/email");
+  assert.equal(call.options.method, "POST");
+  assert.equal(call.options.headers["api-key"], brevoEnv.BREVO_API_KEY);
+  assert.equal(call.options.headers["content-type"], "application/json");
+  const body = JSON.parse(call.options.body);
+  assert.deepEqual(body.sender, { name: "Portfolio Contact", email: "sender@example.com" });
+  assert.deepEqual(body.to, [{ email: "inbox@example.com" }]);
+  assert.deepEqual(body.replyTo, { email: "visitor@example.com", name: "Akhil Example" });
+  assert.equal(body.subject, "[Portfolio contact] Website growth project");
+  assert.match(body.textContent, /I would like to discuss/);
+  assert.doesNotMatch(call.options.body, /test-brevo-api-key/);
 });
 
-test("Gmail access token is cached while sending multiple messages", async () => {
-  let tokenRequests = 0;
-  let sendRequests = 0;
-  const sender = createGmailSender(gmailEnv, async url => {
-    if (url === "https://oauth2.googleapis.com/token") {
-      tokenRequests += 1;
-      return jsonResponse({ access_token: "cached-access-token", expires_in: 3600 });
-    }
-    sendRequests += 1;
-    return jsonResponse({ id: `message-${sendRequests}` });
-  });
-
-  await sender(validMessage);
-  await sender(validMessage);
-  assert.equal(tokenRequests, 1);
-  assert.equal(sendRequests, 2);
-});
-
-test("Gmail provider failures return a generic error and do not expose response secrets", async () => {
-  let calls = 0;
+test("Brevo provider failures return generic errors without exposing credentials or provider details", async () => {
   const app = createApp({
-    env: gmailEnv,
-    fetchImpl: async url => {
-      calls += 1;
-      if (url === "https://oauth2.googleapis.com/token") return jsonResponse({ access_token: "access-token", expires_in: 3600 });
-      return jsonResponse({ error: "sensitive-provider-detail" }, 403);
-    },
+    env: brevoEnv,
+    fetchImpl: async () => jsonResponse({ message: "sensitive-provider-detail" }, 401),
   });
   const response = await request(app).post("/api/contact").send(validMessage);
-  assert.equal(calls, 2);
   assert.equal(response.status, 502);
-  assert.doesNotMatch(response.text, /sensitive-provider-detail|access-token/);
+  assert.doesNotMatch(response.text, /sensitive-provider-detail|test-brevo-api-key/);
 });
 
 test("production CORS blocks unlisted browser origins", async () => {
